@@ -67,6 +67,7 @@ SERIES = [
     '0030-onyx-display-scout.patch',
     '0031-onyx-gdsc-gated-display-scout.patch',
     '0032-onyx-gdsc-uncollapse-scout.patch',
+    '0033-onyx-scout-readout.patch',
 ]
 
 # Apply tree per patch. M = Mu-Silicium checkout at the baseline commit (the
@@ -100,6 +101,7 @@ TARGETS = {
     '0030-onyx-display-scout.patch': 'M',
     '0031-onyx-gdsc-gated-display-scout.patch': 'M',
     '0032-onyx-gdsc-uncollapse-scout.patch': 'M',
+    '0033-onyx-scout-readout.patch': 'M',
 }
 
 # The port's Mu checkout, resolved the way tests/test_accept_firmware.py does
@@ -1130,11 +1132,15 @@ class GdscUnCollapseTests(unittest.TestCase):
     gdsc enable shape - and only after POWER_ON reads 1 touch MDSS. The
     kernel's RETAIN CXC writes, interconnect vote and parent-supply raise
     are deliberately omitted (no RPMh here); a rail-held domain is the 8 s
-    branch, a dump path the 20 s branch. The file tail (the MDSS read, the
-    SSPP dump, the 20 s stall) is byte-identical to the 0031 endpoint, so it
-    sits outside this patch's hunks: order assertions against it read the
+    branch, a dump path the 20 s branch. 0032's file tail (the MDSS read, the
+    SSPP dump, the 20 s stall) was byte-identical to the 0031 endpoint, so it
+    sat outside 0032's hunks: order assertions against the endpoint read the
     live Mu-Silicium tree, which check-firmware-inputs.py already pins to the
-    series endpoint blob for blob.
+    series endpoint blob for blob. 0033 supersedes the two 0032 stall literals
+    with a cadence and a coded terminal fault; the live-tree checks below now
+    assert the structure 0032 established that 0033 keeps (GDSCR first, write
+    before MDSS, rail-held exits before MDSS), while the 0032 patch text itself
+    stays the historical record.
     """
 
     PATCH = '0032-onyx-gdsc-uncollapse-scout.patch'
@@ -1181,8 +1187,13 @@ class GdscUnCollapseTests(unittest.TestCase):
         held = body.index('GDSC held off by rail')
         mdss = body.index('MmioRead32 (ONYX_MDSS_BASE)')
         self.assertLess(held, mdss, 'the rail-held branch must sit before the MDSS read')
-        stall = body.rindex('Stall (8 * 1000 * 1000)', 0, body.index('return EFI_SUCCESS', held))
-        self.assertLess(stall, mdss, 'the rail-held branch stalls and returns before MDSS')
+        branch = body[held:mdss]
+        self.assertIn('gBS->Stall (ONYX_RAIL_PAD_US)', branch)
+        self.assertIn('OnyxTerminalFault ();', branch,
+                      '0033 ends the rail-held branch in the same terminal fault, not a silent return')
+        self.assertLess(branch.index('OnyxTerminalFault ();'),
+                        branch.index('return EFI_SUCCESS', held - held),
+                        'the terminal call precedes the branch return')
 
     def test_the_write_is_a_single_register_bit_clear(self):
         text = patch_text(self.PATCH)
@@ -1196,8 +1207,95 @@ class GdscUnCollapseTests(unittest.TestCase):
         body = self.live_scout()
         for offset in ('0x5000', '0x7000', '0x25000', '0x27000', '0x29000', '0x2B000', '0x2D000'):
             self.assertIn(offset, body)
-        self.assertIn('Stall (20 * 1000 * 1000)', body)
-        self.assertIn('Stall (8 * 1000 * 1000)', body)
+        self.assertIn('ONYX_LINE_STALL_US', body)
+        self.assertIn('ONYX_DUMP_HOLD_US', body)
+        self.assertIn('ONYX_BUCKET_STEP_S', body)
+        self.assertIn('gBS->Stall (20 * 1000 * 1000)', patch_text(self.PATCH),
+                      '0032 is append-only: its historical stalls stay in the patch text')
+
+
+class ScoutReadoutTests(unittest.TestCase):
+    """0033: the scout's readout reaches an observer, coarsely, through reset timing.
+
+    0032's dump is only evidence if it leaves the board. The v4 probe tree
+    (image b8af4003) ended in CpuDeadLoop and never returned inside 130.308 s;
+    ResetSystem is a no-op (control 32e14a3f) and CpuDeadLoop does not return
+    (0030 image 4762d9d6 faulted at ~57 s). 0033 keeps 0032's accesses and adds
+    a readable 100 ms-per-line dump with a 10 s hold, a bucket class for the
+    first plausible SSPP source, a 7 s x code delay and one deliberate read of
+    0x14000000 as the terminal fault. These are static checks of the patch;
+    Unicorn and hardware behaviour are not testable on the host.
+    """
+
+    PATCH = '0033-onyx-scout-readout.patch'
+    SCOUT = 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c'
+
+    def added(self):
+        return '\n'.join(added_source(self.PATCH, self.SCOUT))
+
+    def test_the_readout_constants_are_the_preregistered_ones(self):
+        body = self.added()
+        for needle in (
+            'ONYX_SSPP_SRC_SIZE    0x00',
+            'ONYX_SSPP_SRC0_ADDR   0x14',
+            'ONYX_LINE_STALL_US     100000',
+            'ONYX_DUMP_HOLD_US      (10 * 1000 * 1000)',
+            'ONYX_BUCKET_STEP_S     7',
+            'ONYX_SCOUT_FAULT_ADDR  0x14000000',
+        ):
+            self.assertIn(needle, body)
+
+    def test_the_bucket_boundaries_match_the_memory_map(self):
+        body = self.added()
+        for needle in (
+            'Address >= 0xFC800000',
+            'Address >= 0xB81C0000 && Address < 0xBAE40000',
+            'Address >= 0xBAE40000 && Address < 0xD8000000',
+            'Address >= 0xA8000000 && Address < 0xB81C0000',
+        ):
+            self.assertIn(needle, body)
+        self.assertIn('OnyxScanoutBucket (ScanoutAddress)', body)
+        self.assertIn('OnyxIsPlausibleScanout (SrcSize, SrcAddr)', body)
+
+    def test_no_new_write_no_memory_fill_and_no_dead_loop(self):
+        body = self.added()
+        code = body[body.index('#define ONYX_SSPP_WINDOW'):]
+        self.assertNotIn('MmioAnd32', code,
+                         '0033 adds no write; the only write stays 0032\'s GDSCR bit clear')
+        self.assertEqual(patch_text('0032-onyx-gdsc-uncollapse-scout.patch').count(
+            'MmioAnd32 (ONYX_CORE_GDSCR'), 1)
+        self.assertNotIn('MmioWrite32', code)
+        self.assertNotIn('SetMem', code)
+        self.assertNotIn('CpuDeadLoop', code)
+        self.assertNotIn('ResetSystem', code)
+
+    def test_the_terminal_fault_follows_the_coded_stall(self):
+        body = self.added()
+        dump = body[body.index('gBS->Stall (ONYX_DUMP_HOLD_US);'):]
+        self.assertLess(dump.index('ONYX_BUCKET_STEP_S'), dump.index('OnyxTerminalFault ();'),
+                        'the bucket delay must precede the terminal fault')
+        rail = body[body.index('gBS->Stall (ONYX_RAIL_PAD_US);'):]
+        self.assertLess(rail.index('ONYX_BUCKET_STEP_S'), rail.index('OnyxTerminalFault ();'),
+                        'the rail-held branch uses the same coded terminal')
+
+    def test_the_terminal_read_is_bounded_when_it_returns(self):
+        body = self.added()
+        start = body.index('Returned = MmioRead32 (ONYX_SCOUT_FAULT_ADDR);')
+        terminal = body[start:]
+        self.assertIn('fault did not fire, timing unreadable', terminal[:1000])
+        self.assertIn('gBS->Stall (30 * 1000 * 1000);', terminal[:1000])
+
+    def test_the_inf_no_longer_claims_read_only(self):
+        inf_body = '\n'.join(added_source(
+            self.PATCH, 'Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf'))
+        self.assertNotIn('READ-ONLY reconnaissance', inf_body)
+        self.assertIn('SW_COLLAPSE bit clear', inf_body)
+
+    def test_the_dump_is_paced_for_a_photograph(self):
+        body = self.added()
+        self.assertIn('gBS->Stall (ONYX_LINE_STALL_US);', body)
+        self.assertIn('ONYX_RAIL_PAD_US       (7 * 16 * ONYX_LINE_STALL_US + ONYX_DUMP_HOLD_US)', body)
+        self.assertIn('scan complete: candidate 0x%08x (pipe %u) bucket %u', body)
 
 
 class UefiSeriesTests(unittest.TestCase):

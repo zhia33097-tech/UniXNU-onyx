@@ -146,6 +146,7 @@ Mu-Silicium 侧的改动以补丁序列形式维护在 [patches/uefi](patches/ue
 | `0030` | `OnyxDisplayScoutDxe`：只读侦察驱动排在最后一个有可见日志的派发位置，打印 MDSS 版本与全部 SSPP 源窗口寄存器；第一条读就触发故障并 ~22 秒复位——基址没错（stock DT `mdss_mdp@ae00000`），是显示 GDSC 电源域被塌缩了 |
 | `0031` | 所有 MDSS 访问先过 DISP_CC GDSCR `POWER_ON` 位门控，并 dump stock DT 声明的七条 SSPP 管道；GDSCR 状态读在域塌缩时也安全 |
 | `0032` | 碰 MDSS 之前先清 GDSCR `SW_COLLAPSE` 并按 Linux `gdsc.c` 的使能形状轮询 `POWER_ON` 2 毫秒；域被 rail 压住时原地停下、不碰 MDSS |
+| `0033` | 读数修订：保留 0032 的全部读与唯一那次 GDSCR 位清除，按每行寄存器 100 毫秒加 10 秒保持输出 dump，把首个合理的 SSPP 源地址归入六个内存区域桶，并以 7 秒 × 桶码 的延迟加一次故意的未映射地址读取作为复位定界的终端（rail 压住时用码 6） |
 
 `0002`、`0003` 已撤回，内容并入 `0007`、`0008`、`0009`。其余序列可在全新的
 `Firef1yfly/Mu-Silicium` 检出上按顺序干净应用，并精确重建出产出"已验收固件卷"的那棵树

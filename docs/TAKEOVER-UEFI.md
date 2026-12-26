@@ -1751,3 +1751,98 @@ MemoryMapLib.c and the scout with that value, and the SSPP dump then names the s
 | 0021-0028 | 1270a1e5..d1983dba | light blue; nothing visible; timeline carries the readings |
 | 0029 | 5a71e09d | neither declared display region is scanned |
 | 0030 | 4762d9d6 | grey → black → reset at ~22 s: 0x0AE00000 faults on SM8735 |
+
+## Round recorded 2026-12-26: the SSPP dump gets a readout - one bucket carried by reset timing
+
+This round catches the takeover record up on 0031/0032 and the 2026-12-06 probes, then
+writes patch `0033`. **Nothing in this round was built or run on the device**: no FD or
+boot image SHA-256 exists for 0033, and every timing band below is extrapolated from the
+one 0030 fault run.
+
+### 0031, 0032 and the 2026-12-06 probes (already in the tree before 0033)
+
+- `0031` (`1e4500eb`, FD `70411821`) reads the two DISP_CC GDSCR status words first
+  (0x0AF09000 / 0x0AF0B000), gates every MDSS read on the core `POWER_ON` bit, dumps the
+  seven stock-DT SSPP pipes and ends each branch in a stall. Its recorded observation
+  (ladder-20261206T033239Z.json) was no fastboot/Android return inside the 130.083 s
+  window with a grey panel; `gdsc-observation-review-20261206.json` marks that as
+  inconclusive - no register value was captured and no branch was identified.
+- `0032` (`f335bfec`, FD `95587044`) un-collapses the display GDSC (clears `SW_COLLAPSE`
+  bit 0, polls `POWER_ON` bit 31 for 40 x 50 us - the Linux `gdsc.c` shape), exits before
+  MDSS on a rail-held domain, then runs the same seven-pipe dump. It was never booted
+  plain: the reset control superseded it for the timeline question and the probe tree
+  superseded its exits.
+- Reset-delimited control (image `32e14a3f`, ladder-20261206T055323Z.json): no return in
+  130.083 s and a constant grey panel - `ResetSystem(EfiResetCold)` is a no-op on this
+  board (`onyx.dsc` links `ArmPsciResetSystemLib`). That row retired `ResetSystem` as a
+  terminal.
+- Control v2 (image `6b16208e`, FD `fb751126`, ladder-20261206T060841Z.json): 6 s stall
+  then `CpuDeadLoop`; no return in 130.308 s. A dead loop at the scout position is not a
+  host-observable terminal either.
+- GDSC scout v4 probe tree (image `b8af4003`, FD `ef661226`, ladder-20261206T063059Z.json):
+  0032's MMIO semantics with 15 s delays and `CpuDeadLoop` terminals. No return in the
+  130.308 s window. If the driver dispatched, the GDSCR and MDSS reads survived and the
+  display island is reachable at least that far; the SSPP values were lost with the dead
+  loop, and non-dispatch is not excluded. The probe was built from a probe tree, not the
+  reviewed series.
+
+The terminal model now rests on three measured facts: an SError fault at the scout
+position resets the board at away_s 56.955 (0030 image `4762d9d6`, ~21.9 s survival +
+~35 s reset tail); `ResetSystem` is a no-op; `CpuDeadLoop` does not return inside the
+window. `docs/bringup/gdsc-observation-review-20261206.json` requires, before any further
+device command: exact serial confirmation, SHA-256 binding of control/probe/image/FD,
+distinct pre-registered delays per branch with the same explicit terminal, and direct
+register evidence before changing a framebuffer address or declaring a rail fault.
+
+### 0033 - `patches/uefi/0033-onyx-scout-readout.patch`
+
+Generated from the true 0032 endpoint (`OnyxDisplayScoutDxe.c` blob `01d880b`, INF blob
+`5ff8457`) in a worktree rebuilt from 0001..0032; it touches only
+`OnyxDisplayScoutDxe.c` and `.inf` and leaves every 0032 register access byte-for-byte:
+the GDSCR reads, the single `MmioAnd32` SW_COLLAPSE bit clear, the 40 x 50 us POWER_ON
+poll, the rail-held pre-MDSS exit and the seven-pipe 0x40-byte SSPP dump at the stock
+DT offsets `0x5000 0x7000 0x25000 0x27000 0x29000 0x2B000 0x2D000`.
+
+What is new is only the readout:
+
+- **Readable dump cadence.** `PrintWindow` stalls `ONYX_LINE_STALL_US` = 100 ms after
+  each of 16 register lines per pipe (112 lines, ~11.2 s) and the finished dump is held
+  `ONYX_DUMP_HOLD_US` = 10 s. If the panel ever scans the console format again, the dump
+  is a static frame an operator can photograph instead of a blink.
+- **Bucket classifier.** For the first pipe whose `SRC_SIZE` (offset 0x00, both 16-bit
+  width and height non-zero) and `SRC0_ADDR` (0x14, >= 0x80000000, != 0xFFFFFFFF,
+  4-byte aligned; offsets from upstream Linux `dpu_hw_sspp.c`) look like a real scanout
+  source, the address is classified into: 0 no candidate; 1 `>= 0xFC800000`
+  (Display_Reserved and above); 2 Display_Demura `0xB81C0000..0xBAE40000`; 3 DXE_Heap
+  `0xBAE40000..0xD8000000`; 4 Kernel or XBL_Ramdump `0xA8000000..0xB81C0000`; 5 any other
+  DDR address. The bucket names a memory-map region family, never an exact address.
+- **Reset-delimited terminal.** A 7 s x bucket stall precedes one deliberate read of
+  0x14000000, which lies in the undeclared gap between TLMM (ends 0x10000000) and SMMU
+  (starts 0x15000000) in MemoryMapLib. That read is expected to fault like 0030 and let
+  the armed boot watchdog reset the board. The rail-held branch does not draw the dump;
+  it waits `ONYX_RAIL_PAD_US` = 11.2 s + 10 s = 21.2 s, applies code 6 (42 s) and takes
+  the same terminal. If the read returns instead of faulting, the driver prints the
+  returned word and "fault did not fire, timing unreadable", stalls 30 s and returns -
+  bounded and loud, and not a bucket reading.
+- The INF comment no longer calls the module read-only: since 0032 the one write is the
+  GDSCR SW_COLLAPSE clear, and 0033 adds none.
+
+Timing predictions are pre-registered in `docs/bringup/scout-readout-20261226.json`:
+base about 80 s (0030's 56.955 s plus 21.2 s dump cadence and hold), half-open +/-3 s
+bands at 80 + 7c for codes 0..5 (77-83, 84-90, 91-97, 98-104, 105-111, 112-118 s), code
+6 rail-held at 119-125 s; a return before 74 s is a pre-dump fault (GDSCR-stage,
+0030-shaped, no bucket); no return inside the 130.308 s window decodes nothing. The base
+is extrapolated, not calibrated for this dump; any return outside its band, or a panel
+carrying the no-fault message, is rejected rather than rounded to a bucket.
+
+Not done / cannot be done in this round: no Mu-Silicium build toolchain or device was
+available, so no FD or boot image was produced, no SHA-256 was bound for them, no
+register or timing row was measured, and the 100 ms line cadence, the 30 s bounded return
+and the assumption that 0x14000000 is unmapped at runtime are all untested. Host-side,
+`tests/test_uefi_patch_series.py` names 0033 in SERIES and TARGETS (twenty-eight patches),
+adds ScoutReadoutTests (7 static cases) and adapts the GdscUnCollapseTests live-tree
+checks to the 0033 endpoint while keeping 0032's historical stall literals pinned in the
+0032 patch text. The next device step is to build and hash the series-through-0033 image,
+confirm the serial, and run one fastboot-boot ladder attempt against the pre-registration;
+if it is measured or fails, the next patch is 0034 (append-only), and no menu framebuffer
+repoint happens until the SSPP dump route has named the scanout region family.

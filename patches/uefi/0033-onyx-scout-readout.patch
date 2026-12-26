@@ -1,0 +1,371 @@
+# onyx port 0033: a reset-delimited scanout-bucket readout for the SSPP dump
+#
+# Scope: OnyxDisplayScoutDxe.c and the INF comment only (no DXE.inc, DSC, FDF,
+#   MemoryMapLib or MMIO mapping change; the series stays append-only).
+# Why: 0032's SSPP dump is only useful if its output reaches an observer. The
+#   2026-12-06 probe-tree run (image b8af4003, docs/bringup/scout-reset2-
+#   20261206.json, ladder-20261206T063059Z.json) ended in CpuDeadLoop and never
+#   returned inside 130.308 s, and the measured terminal actions leave one
+#   host-observable end: ResetSystem is a no-op (control 32e14a3f), CpuDeadLoop
+#   does not return, while a deliberate SError fault at the scout position
+#   reset the board at ~57 s in 0030 (image 4762d9d6). 0033 keeps 0032's
+#   GDSCR read/poll and SSPP dump and adds: a 100 ms stall per printed register
+#   line plus a 10 s hold so a working panel shows a photographable dump; a
+#   class of the first plausible SSPP source (SRC_SIZE 0x00, SRC0_ADDR 0x14
+#   from upstream Linux dpu_hw_sspp.c) into six memory-map buckets; a 7 s x
+#   code stall before one deliberate read of 0x14000000 (the undeclared gap
+#   between TLMM and SMMU in MemoryMapLib); and code 6 for the rail-held branch
+#   padded to the same base. Expected away ~80 s + 7 s x code; the
+#   pre-registration is docs/bringup/scout-readout-20261226.json.
+# Limits: no new MMIO write (only 0032's single GDSCR bit clear), no
+#   framebuffer or scanout memory write, no repoint, no clock/PHY/panel change,
+#   and no claim that the scout dispatched or that any rail is off. The bucket
+#   names a memory-map region family only, not the exact scanout address. The
+#   terminal relies on 0x14000000 being unmapped at runtime (if it returns, the
+#   driver prints the word, stalls 30 s and returns and the run is unreadable),
+#   and the timing base is extrapolated from the single 0030 fault run, not
+#   calibrated for this dump.
+diff --git a/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c b/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c
+index 01d880b..f6d7ac1 100644
+--- a/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c
++++ b/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c
+@@ -1,41 +1,62 @@
+ /** @file
+-  onyx display scout v3: un-collapse the display GDSC when it is off, then
+-  dump the SSPP source registers of the real DPU layout.
++  onyx display scout v3, readout revision: un-collapse the display GDSC when
++  it is off, dump the SSPP source registers, and carry one coarse scanout
++  bucket to the host over a reset-delimited timing channel.
+ 
+   Copyright (c) 2026, UniXNU contributors. All rights reserved.
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+-  v2 (patch 0031) proved the safe-read ordering: the DISP_CC GDSCR status
+-  registers can be read with the domain collapsed, and every MDSS access is
+-  gated on the core POWER_ON bit. The 2026-12-05 runs (0023..0030, seven
+-  boots) all showed a dead panel channel, so the expected reading is OFF -
+-  and this revision acts on it instead of stopping.
+-
+-  When the core GDSCR reports OFF, v3 clears SW_COLLAPSE (bit 0) and polls
+-  POWER_ON (bit 31) for up to 2000 us - the exact Linux gdsc enable shape
+-  (drivers/clk/qcom/gdsc.c, checked 2026-12-06: PWR_ON_MASK=BIT(31),
+-  SW_COLLAPSE_MASK=BIT(0), STATUS_POLL_TIMEOUT_US=2000). Writing bit 0 of a
+-  GDSCR that is already on is a no-op the kernel itself performs for votable
+-  domains at probe time, so the write is safe in every state the register
+-  can be in. What the kernel sequence does and this patch deliberately does
+-  not: RETAIN_MEM|RETAIN_PERIPH CXC writes (offsets live in kernel clock
+-  tables, not the DT), the interconnect vote and the parent-supply raise
+-  (no RPMh here; the stock DT gdsc nodes carry parent-supply for a reason).
+-  If POWER_ON still does not rise, the domain is held by its rail - stop,
+-  do not touch MDSS. Retained register content is treated as likely: the
+-  panel was still displaying when 0030 faulted, so the collapse - if real -
+-  happened late and clean.
+-
+-  If the domain comes back (or was never off), the SSPP dump runs exactly as
+-  in 0031: seven pipes at the stock DT offsets, first 0x40 bytes each, where
+-  SRC_SIZE, SRC_XY, SRC_OUT_SIZE and the scanout source address live - the
+-  register reading back as a physical RAM address names the buffer the menu
+-  must draw into.
+-
+-  Outcome is also encoded in time: any path that reaches the dump stalls
+-  20 s; a rail-held domain stalls 8 s. The raw GDSCR words before and after
+-  the attempt print either way, so the branch is recoverable from the log
+-  when the panel shows it.
++  v3 (patch 0032) proved the safe-read ordering, un-collapses a rail-collapsed
++  GDSC (clear SW_COLLAPSE bit 0, poll POWER_ON bit 31 for up to 2000 us - the
++  Linux gdsc.c enable shape) and dumps the seven SSPP windows the stock DT
++  declares. The 2026-12-06 probe tree run (image b8af4003, docs/bringup/
++  scout-reset2-20261206.json, ladder-20261206T063059Z.json) ended in a dead
++  loop and never returned inside the 130.308 s window: if its read-only GDSCR
++  and MDSS reads reached the hardware, both survived, and the SSPP values were
++  lost with the dead loop. Two terminal actions are measured and failed as
++  host-observable ends for a dump: ResetSystem is a no-op here (control image
++  32e14a3f), and CpuDeadLoop does not return. The one calibrated terminal is
++  an SError fault at the scout position: 0030 (image 4762d9d6) faulted at
++  roughly 57 s away-from-fastboot, a ~22 s survival plus a ~35 s reset tail.
++
++  This revision keeps every 0032 register access byte-for-byte (including the
++  single GDSCR bit clear) and changes only what happens after and beside it:
++
++  - The dump is drawn at a readable cadence: PrintWindow stalls 100 ms after
++    each of the 16 words it prints (112 lines over seven pipes, ~11.2 s) and
++    the finished dump is held for 10 s. If the panel ever scans the console
++    framebuffer again, the whole dump is a static frame an operator can
++    photograph, not a blink.
++  - The dump is also carried to the one host-observable channel this board
++    has returned from: the reset time. The first pipe whose SRC_SIZE is a
++    plausible non-zero size and whose SRC0_ADDR (register offsets from the
++    upstream Linux dpu_hw_sspp.c: SRC_SIZE 0x00, SRC0_ADDR 0x14) is a
++    plausible 4-byte-aligned DDR address is classified into six buckets:
++      0 no plausible source
++      1 Display_Reserved and above (>= 0xFC800000)
++      2 Display_Demura (0xB81C0000..0xBAE40000)
++      3 DXE_Heap (0xBAE40000..0xD8000000)
++      4 Kernel or XBL_Ramdump (0xA8000000..0xB81C0000)
++      5 any other DDR address
++    The bucket (0..5) is applied as a 7 s x code stall before the terminal
++    fault; the rail-held GDSC branch pads to the same base (the dump-line
++    cadence plus the 10 s hold) and uses code 6. Every path that reaches a
++    branch therefore ends in one deliberate read of 0x14000000, the undeclared
++    gap between TLMM (ends 0x10000000) and SMMU (starts 0x15000000) in
++    MemoryMapLib, at a predicted away time of about 80 s + 7 s x code.
++  - If that read returns instead of faulting, the terminal did not fire: the
++    word is printed, the driver stalls 30 s and returns, and the record says
++    the timing channel is unreadable rather than rounding a reading to a
++    bucket.
++
++  What this does not do: it adds no MMIO write beyond 0032's GDSCR SW_COLLAPSE
++  clear, writes no framebuffer or scanout memory, repoints nothing, enables no
++  clock or PHY and names no exact scanout address. The bucket names only the
++  memory-map region family that holds the first plausible SSPP source; the
++  exact address still needs a finer readout or a visible dump. A reading is
++  decoded only if it lands in its pre-registered band in docs/bringup/
++  scout-readout-20261226.json; a no-return row or a mid-band reading is not
++  evidence for any bucket.
+ **/
+ 
+ #include <Uefi.h>
+@@ -73,7 +94,84 @@
+ STATIC CONST UINT32  OnyxSsppOffsets[7] = {
+   0x5000, 0x7000, 0x25000, 0x27000, 0x29000, 0x2B000, 0x2D000
+ };
+-#define ONYX_SSPP_WINDOW  0x40
++#define ONYX_SSPP_WINDOW      0x40
++#define ONYX_SSPP_SRC_SIZE    0x00
++#define ONYX_SSPP_SRC0_ADDR   0x14
++
++//
++// Readout timing. The line stall makes the 112-word window dump readable if
++// the panel scans it; the hold keeps the finished frame; the bucket step is
++// the timing code. The rail-held pad equals the dump's own line-stall budget
++// plus the hold so both branches share the same base before the code delay.
++//
++#define ONYX_LINE_STALL_US     100000
++#define ONYX_DUMP_HOLD_US      (10 * 1000 * 1000)
++#define ONYX_BUCKET_STEP_S     7
++#define ONYX_RAIL_PAD_US       (7 * 16 * ONYX_LINE_STALL_US + ONYX_DUMP_HOLD_US)
++
++//
++// Deliberate terminal read: absent from MemoryMapLib, inside the gap between
++// TLMM (0x0F000000..0x10000000) and SMMU (0x15000000..0x17000000). The 0030
++// fault shows an unmapped read at the scout position resets the board.
++//
++#define ONYX_SCOUT_FAULT_ADDR  0x14000000
++
++//
++// A plausible scanout source: non-zero 16-bit width and height in SRC_SIZE,
++// and a 4-byte-aligned address inside the 32-bit DDR window. The sentinel 0
++// cannot pass, so "no candidate" and a real address stay distinct.
++//
++STATIC
++BOOLEAN
++OnyxIsPlausibleScanout (
++  IN UINT32  SrcSize,
++  IN UINT32  Address
++  )
++{
++  if (SrcSize == 0 || (SrcSize & 0xFFFF) == 0 || (SrcSize >> 16) == 0) {
++    return FALSE;
++  }
++
++  if (Address < 0x80000000 || Address == 0xFFFFFFFF) {
++    return FALSE;
++  }
++
++  return ((Address & 0x3) == 0);
++}
++
++//
++// Memory-map buckets, in the range order used by the header block. Bucket 0
++// is the no-candidate sentinel; bucket 6 is reserved for the rail-held path
++// and is never returned by the address classifier.
++//
++STATIC
++UINTN
++OnyxScanoutBucket (
++  IN UINT32  Address
++  )
++{
++  if (Address == 0) {
++    return 0;
++  }
++
++  if (Address >= 0xFC800000) {
++    return 1;
++  }
++
++  if (Address >= 0xB81C0000 && Address < 0xBAE40000) {
++    return 2;
++  }
++
++  if (Address >= 0xBAE40000 && Address < 0xD8000000) {
++    return 3;
++  }
++
++  if (Address >= 0xA8000000 && Address < 0xB81C0000) {
++    return 4;
++  }
++
++  return 5;
++}
+ 
+ STATIC
+ VOID
+@@ -93,9 +191,33 @@ PrintWindow (
+       Offset,
+       MmioRead32 (Base + Offset)
+       ));
++    gBS->Stall (ONYX_LINE_STALL_US);
+   }
+ }
+ 
++//
++// The one calibrated terminal: a deliberate read of an unmapped address,
++// taken after the coded stall. A return here is printed and bounded so a
++// missing fault cannot wedge the driver.
++//
++STATIC
++VOID
++OnyxTerminalFault (
++  VOID
++  )
++{
++  UINT32  Returned;
++
++  Returned = MmioRead32 (ONYX_SCOUT_FAULT_ADDR);
++  DEBUG ((
++    DEBUG_ERROR,
++    ONYX_SCOUT_PREFIX "terminal read 0x%08x returned 0x%08x - fault did not fire, timing unreadable\n",
++    ONYX_SCOUT_FAULT_ADDR,
++    Returned
++    ));
++  gBS->Stall (30 * 1000 * 1000);
++}
++
+ EFI_STATUS
+ EFIAPI
+ OnyxDisplayScoutEntry (
+@@ -105,7 +227,10 @@ OnyxDisplayScoutEntry (
+ {
+   UINT32  CoreGdscr;
+   UINT32  Int2Gdscr;
++  UINT32  ScanoutAddress;
++  UINTN   ScanoutPipe;
+   UINTN   Pipe;
++  UINTN   Bucket;
+ 
+   //
+   // Safe reads first: the Linux clock driver reads GDSCR status with the
+@@ -154,10 +279,22 @@ OnyxDisplayScoutEntry (
+     if ((CoreGdscr & ONYX_GDSC_POWER_ON) == 0) {
+       //
+       // Rail-held (mmcx or a missing parent vote): no RPMh in this firmware.
+-      // Do not touch MDSS - that is the fault 0030 died of.
++      // Do not touch MDSS - that is the fault 0030 died of. Pad to the dump
++      // base, apply code 6, and end in the same terminal fault.
+       //
+-      DEBUG ((DEBUG_ERROR, ONYX_SCOUT_PREFIX "GDSC held off by rail - MDSS untouched\n"));
+-      gBS->Stall (8 * 1000 * 1000);
++      DEBUG ((DEBUG_ERROR, ONYX_SCOUT_PREFIX "GDSC held off by rail - MDSS untouched, readout code 6\n"));
++      Bucket = 6;
++      DEBUG ((
++        DEBUG_ERROR,
++        ONYX_SCOUT_PREFIX "terminal: pad %u us, code %u delay %u s, then read 0x%08x\n",
++        (UINT32)ONYX_RAIL_PAD_US,
++        (UINT32)Bucket,
++        (UINT32)(Bucket * ONYX_BUCKET_STEP_S),
++        ONYX_SCOUT_FAULT_ADDR
++        ));
++      gBS->Stall (ONYX_RAIL_PAD_US);
++      gBS->Stall ((UINTN)Bucket * ONYX_BUCKET_STEP_S * 1000 * 1000);
++      OnyxTerminalFault ();
+       return EFI_SUCCESS;
+     }
+   }
+@@ -168,20 +305,53 @@ OnyxDisplayScoutEntry (
+     MmioRead32 (ONYX_MDSS_BASE)
+     ));
+ 
++  ScanoutAddress = 0;
++  ScanoutPipe    = 0;
++
+   for (Pipe = 0; Pipe < (sizeof (OnyxSsppOffsets) / sizeof (OnyxSsppOffsets[0])); Pipe++) {
++    UINTN  PipeBase = ONYX_MDSS_BASE + OnyxSsppOffsets[Pipe];
++
++    if (ScanoutAddress == 0) {
++      UINT32  SrcSize = MmioRead32 (PipeBase + ONYX_SSPP_SRC_SIZE);
++      UINT32  SrcAddr = MmioRead32 (PipeBase + ONYX_SSPP_SRC0_ADDR);
++
++      if (OnyxIsPlausibleScanout (SrcSize, SrcAddr)) {
++        ScanoutAddress = SrcAddr;
++        ScanoutPipe    = Pipe;
++      }
++    }
++
+     PrintWindow (
+       (Pipe < 2) ? "VIG" : "DMA",
+-      ONYX_MDSS_BASE + OnyxSsppOffsets[Pipe],
++      PipeBase,
+       ONYX_SSPP_WINDOW
+       );
+   }
+ 
+-  DEBUG ((DEBUG_ERROR, ONYX_SCOUT_PREFIX "scan complete\n"));
++  Bucket = OnyxScanoutBucket (ScanoutAddress);
++
++  DEBUG ((
++    DEBUG_ERROR,
++    ONYX_SCOUT_PREFIX "scan complete: candidate 0x%08x (pipe %u) bucket %u\n",
++    ScanoutAddress,
++    (UINT32)ScanoutPipe,
++    (UINT32)Bucket
++    ));
++  DEBUG ((
++    DEBUG_ERROR,
++    ONYX_SCOUT_PREFIX "terminal: hold %u us, code %u delay %u s, then read 0x%08x\n",
++    (UINT32)ONYX_DUMP_HOLD_US,
++    (UINT32)Bucket,
++    (UINT32)(Bucket * ONYX_BUCKET_STEP_S),
++    ONYX_SCOUT_FAULT_ADDR
++    ));
+ 
+   //
+-  // Length codes the branch into the away-from-fastboot seconds when the
+-  // panel shows nothing.
++  // Hold the finished dump for a photograph, add the bucket's 7 s step,
++  // then take the terminal fault. Every dump branch ends here.
+   //
+-  gBS->Stall (20 * 1000 * 1000);
++  gBS->Stall (ONYX_DUMP_HOLD_US);
++  gBS->Stall ((UINTN)Bucket * ONYX_BUCKET_STEP_S * 1000 * 1000);
++  OnyxTerminalFault ();
+   return EFI_SUCCESS;
+ }
+diff --git a/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf b/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf
+index 5ff8457..31bed3c 100644
+--- a/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf
++++ b/Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf
+@@ -1,6 +1,6 @@
+ ## @file
+-#  onyx display scout: read MDSS/DPU revisions and SSPP scan addresses while
+-#  the DEBUG log is still visible.
++#  onyx display scout: read the GDSCR, MDSS and SSPP source windows, then
++#  carry one coarse scanout bucket over the reset-delimited timing channel.
+ #
+ #  Copyright (c) 2026, UniXNU contributors. All rights reserved.
+ #  SPDX-License-Identifier: BSD-2-Clause-Patent
+@@ -28,9 +28,11 @@
+   UefiDriverEntryPoint
+ 
+ #
+-# READ-ONLY reconnaissance: the driver issues no writes and registers nothing,
+-# so it changes no display state and a wrong base only reads an unmapped bus.
+-# Its position is set in Include/DXE.inc, before GraphicsConsoleDxe, so the
++# Reconnaissance driver, not read-only since 0032: the only MMIO write is the
++# GDSCR SW_COLLAPSE bit clear; 0033 adds no write, keeps the dump on screen
++# with a slow cadence and ends every branch in a deliberate read of an
++# unmapped address. It registers nothing and repoints no framebuffer. Its
++# position is set in Include/DXE.inc, before GraphicsConsoleDxe, so the
+ # printout lands in the part of the log the panel can still show.
+ #
+ [Depex]

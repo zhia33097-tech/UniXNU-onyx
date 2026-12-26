@@ -170,6 +170,7 @@ The Mu-Silicium side is carried as a series in [patches/uefi](patches/uefi):
 | `0030` | `OnyxDisplayScoutDxe`: a read-only scout at the last visibly-logged dispatch position prints the MDSS revision and every SSPP source window; its first read faulted and reset the board ~22 s in — the base was right (stock DT `mdss_mdp@ae00000`), the display GDSC domain was collapsed |
 | `0031` | gates every MDSS access on the DISP_CC GDSCR `POWER_ON` bit and dumps the seven SSPP pipes the stock DT declares; the GDSCR status reads are safe with the domain collapsed |
 | `0032` | clears GDSCR `SW_COLLAPSE` and polls `POWER_ON` for 2 ms (the Linux `gdsc.c` enable shape) before touching MDSS; a rail-held domain stops with MDSS untouched |
+| `0033` | the readout revision: keeps 0032's reads and single GDSCR bit clear, dumps at 100 ms per register line plus a 10 s hold, classifies the first plausible SSPP source into six memory-region buckets, and carries the bucket (rail-held = code 6) as a 7 s x code delay before one deliberate read of an unmapped address as the reset-delimited terminal |
 
 `0002` and `0003` were withdrawn: their content now lives in `0007`, `0008` and
 `0009`. The remaining series applies cleanly, in order, to a fresh

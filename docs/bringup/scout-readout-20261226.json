@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "record_kind": "pre_registration",
+  "created_utc": "2026-12-26T07:44:16Z",
+  "title": "GDSC scout 0033 readout revision: a reset-delimited scanout-bucket code for the SSPP dump",
+  "question": "Which memory-map region family holds the first plausible DPU SSPP source (SRC_SIZE/SRC0_ADDR) of the display island our firmware reaches, answered by the time the board returns from a deliberate terminal fault?",
+  "why": [
+    "The v4 probe tree run (image b8af4003, fd ef661226, docs/bringup/scout-reset2-20261206.json, ladder-20261206T063059Z.json) ended in CpuDeadLoop and never returned inside the 130.308 s window. If its driver dispatched, GDSCR and MDSS reads survived, but the SSPP values were lost with the dead loop and non-dispatch was not excluded.",
+    "Two terminal actions are measured as unusable for carrying a dump: ResetSystem(EfiResetCold) is a no-op here (control image 32e14a3f, ladder-20261206T055323Z.json; onyx.dsc links ArmPsciResetSystemLib), and CpuDeadLoop does not return inside the window (control v2 image 6b16208e, ladder-20261206T060841Z.json). The one calibrated terminal is an SError fault at the scout position: 0030 image 4762d9d6 faulted on MDSS 0x0AE00000 and the board reset into Android at away_s 56.955 (ladder-20261205T150353Z.json; ~21.9 s of firmware survival plus a ~35 s reset tail).",
+    "0033 keeps every 0032 register access unchanged (GDSCR status reads, the single MmioAnd32 SW_COLLAPSE bit clear, the 40 x 50 us POWER_ON poll, the rail-held branch and the seven-pipe 0x40-byte SSPP dump at the stock DT offsets 0x5000 0x7000 0x25000 0x27000 0x29000 0x2B000 0x2D000) and changes only the observation: a 100 ms stall after each printed register line (112 lines, ~11.2 s), a 10 s hold, a bucket class for the first plausible SRC_SIZE/SRC0_ADDR pair (register offsets from upstream Linux dpu_hw_sspp.c: SRC_SIZE 0x00, SRC0_ADDR 0x14), and a 7 s x bucket delay before one deliberate read of 0x14000000.",
+    "0x14000000 is not in MemoryMapLib: it sits in the gap between TLMM (0x0F000000..0x10000000) and SMMU (0x15000000..0x17000000). The read is expected to fault like 0030's first unmapped read and reset the board through the armed boot watchdog. A return instead of a fault prints the word and the message 'fault did not fire, timing unreadable', stalls 30 s and returns, so a missing terminal is bounded and stated rather than silent.",
+    "Safety: beyond 0032's GDSCR SW_COLLAPSE bit clear, 0033 adds no MMIO write, writes no RAM or framebuffer, repoints no scanout or menu framebuffer, enables no clock or PHY and touches no panel. Every branch that reaches a bucket ends in the one deliberate unmapped read."
+  ],
+  "artefacts": {
+    "patch": {
+      "path": "patches/uefi/0033-onyx-scout-readout.patch",
+      "sha256": "04484b7f9b0a31e6b7ac67b85335f50dac6bc0ddeaef8778808a7cff1bb0fb77"
+    },
+    "patched_scout_source": {
+      "path": "Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.c",
+      "sha256": "c1398e66d6ada1621ae31466f22bb9addd5c1f9bdc61366b70aa4cd975943ded",
+      "blob": "f6d7ac167b5719f8cf485aa4509d0c8e0216a9f0",
+      "note": "SHA-256 of the file produced by applying the series through 0033 to Mu-Silicium 1d0f1e41018b2519ab9b41b60ac073453e346ba0; not yet the SHA-256 of a built FD or boot image."
+    },
+    "patched_scout_inf": {
+      "path": "Platforms/Xiaomi/onyxPkg/Drivers/OnyxDisplayScoutDxe/OnyxDisplayScoutDxe.inf",
+      "sha256": "6ba39bb0b3fe66092dafa6aafc0fe2780e7f01d631dbf224463016bfc5c0bcd3",
+      "blob": "31bed3c29c77b65858df9dc5782f57eaf916234b"
+    },
+    "fd": null,
+    "image": null,
+    "dtb": "unchanged from 42dc9ca6223c3b0ba61d6960c611bca08ddeb2283d41657cbf2d0fe7f88d013f",
+    "build_status": "not_built: no Mu-Silicium build toolchain and no device in the round that prepared 0033. FD and image SHA-256 values are deliberately absent; a device run must first build the FD/image from the series through 0033, hash them, and confirm them with device-ladder.py --confirm-sha256 before this pre-registration is used."
+  },
+  "order": "Build the FD and boot image from the series through 0033 (no probe-tree edits), confirm the exact device serial is available, then boot only with fastboot boot (never fastboot flash) and a cold-restarted bootloader. Attach the actual FD/image/DTB SHA-256 values and the raw ladder record before recording measured. A no-return row without the built hashes is not data for this pre-registration.",
+  "predictions": [
+    "Timing model: 0030 measured away_s 56.955 with the fault at the scout position before any dump work. 0033 adds the dump's own 21.2 s (112 lines x 100 ms + 10 s hold) before the coded delay for buckets 0..5, so base B is about 78.2 s (rounded to the pre-registered 80 s); the rail-held branch waits ONYX_RAIL_PAD_US 21.2 s plus code 6 x 7 s = 42 s, so its base is the same. Bands are half-open, centred on 80 + 7c with +/-3 s, the 7 s step matching ONYX_BUCKET_STEP_S.",
+    "code 0 (no plausible SSPP source; away 77-83 s): the terminal fired after a completed dump and the first plausible scan found no pipe with non-zero SRC_SIZE width and height and a plausible aligned DDR SRC0_ADDR - either the pipes are off, the offsets/bit layout differ, or no scanout source is programmed.",
+    "code 1 (away 84-90 s): the first plausible source lies in Display_Reserved or above (>= 0xFC800000). code 2 (91-97 s): Display_Demura 0xB81C0000..0xBAE40000. code 3 (98-104 s): DXE_Heap 0xBAE40000..0xD8000000. code 4 (105-111 s): Kernel or XBL_Ramdump 0xA8000000..0xB81C0000. code 5 (112-118 s): any other DDR address >= 0x80000000. Each reading names only the region family, not the exact scanout address.",
+    "code 6 (away 119-125 s): the rail-held GDSC branch - core GDSCR POWER_ON stayed 0 after the SW_COLLAPSE clear and the 2 ms poll; MDSS was not touched; the driver padded to the dump base and applied code 6.",
+    "away about 53-60 s (or any return before 74 s): the fault fired before the dump completed - most likely the first DISP_CC GDSCR read (0030-shaped fault with no GDSCR-only measurement yet) - and is not a bucket reading; it falsifies the v4 'GDSCR readable' assumption instead.",
+    "no return inside the 130.308 s window: the terminal fault did not fire, the driver did not dispatch, or execution wedged before the terminal; this row no longer adds bucket information and is not decoded.",
+    "any return outside every band, or a panel photograph carrying 'fault did not fire, timing unreadable': the timing model or the terminal assumption failed; do not round it to a bucket. The panel dump (100 ms per line, 10 s hold) is the direct reading if the panel ever scans the console framebuffer again; a constant grey panel is inconclusive on its own."
+  ],
+  "limits_of_the_prediction": [
+    "The base B is extrapolated from the single 0030 fault run (away_s 56.955); the text cadence and 10 s hold of 0033 have not been measured on the device and the reset tail may differ with image size or boot state. A band reading is accepted only inside its half-open pre-registered range and only together with the built FD/image SHA-256 and endpoint kind.",
+    "ONYX_RAIL_PAD_US is computed as 7 * 16 * 100 us + 10 s = 21.2 s; the rail-held branch does not draw the dump, so its base matches the dump base by construction, not by measurement.",
+    "If the terminal read of 0x14000000 returns instead of faulting, the driver prints that fact, stalls 30 s and returns; a host-observed return from that path is not a reset-delimited reading and must be rejected if the endpoint is a firmware return rather than an Android reset.",
+    "The bucket classifier checks SRC_SIZE width and height both non-zero and SRC0_ADDR >= 0x80000000, != 0xFFFFFFFF and 4-byte aligned. Bit-field order is taken from upstream Linux dpu_hw_sspp.c; a wrong assumed layout shows up as code 0, never as a wrong region claim."
+  ],
+  "does_not_prove": [
+    "that the scout dispatched, that the GDSC is on or off, or that any rail is at fault",
+    "the exact scanout address or the scanout framebuffer geometry",
+    "that the DPU is pushing, that the panel scans any firmware-written memory, or that the firmware framebuffer should be repointed",
+    "a milestone: no image has cold-booted to an interactive menu in this round, and no FD/image hash exists yet for 0033",
+    "that a visible panel dump was observed; the panel channel remains unmeasured for 0033"
+  ],
+  "boot_command_safety": "fastboot boot only; never fastboot flash. No device command is issued by this record; build, hash and confirm the serial first."
+}
